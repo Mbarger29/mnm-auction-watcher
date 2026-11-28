@@ -1,0 +1,44 @@
+MnM Auction Watcher - version history
+=====================================
+Your price history is NOT stored in this folder (it's in
+%APPDATA%\MnMAuctionWatcher, or the folder you picked in Settings), so you
+can keep several versions side by side and switch between them. Every
+version reads the same data.
+
+1.5.0  (Nov 28, 2026)
+  - Compare with MnMdb: new "Compare (MnMdb)" tab puts your server's prices
+    next to Trem's averages from mnm-db.com - Yours, Trem 10-day average,
+    Trem 30-day range, number of Trem posts, and the difference.
+    Filters: Items on both / Cheaper here / Pricier here / All MnMdb items,
+    WTS or WTB, by category, plus search.
+  - Every item tab gets "Trem avg" and "vs Trem" columns.
+  - Item detail windows show the Trem average and 30-day range.
+  - MnMdb prices download automatically every 6 hours (can be turned off in
+    Settings) or with the "Update MnMdb prices" button. They're cached, so the
+    comparison still works offline.
+
+1.4.0  (Nov 15, 2026)
+  - Version number shown in the title bar, header and Settings.
+  - Each update now comes as its own versioned zip/folder so you can roll back.
+  - Database is stamped with a layout version so future updates can protect it.
+
+1.3.0  (Nov 15, 2026)
+  - Wiki links: right-click an item -> Open wiki page, Ctrl+click a row, or
+    click the item name / Open wiki page button in the detail window.
+  - Wiki address can be changed in Settings.
+
+1.2.0  (Nov 14, 2026)
+  - Choose where the database is saved (e.g. an SD card) in Settings.
+  - Handles the SD card being missing at startup (Retry / temporary database).
+  - Safer database writes for removable drives.
+  NOTE: versions older than 1.2.0 ignore the chosen folder and use the
+  default data folder.
+
+1.1.0  (Nov 14, 2026)
+  - Dark redesign with tabs: Overview, Crafting, Weapons, Armor,
+    Accessories, Other, Buying (WTB), Live feed.
+  - Overview pie chart by category, types breakdown, most posted items.
+  - Seller / buyer names on every item.
+
+1.0.0  (Nov 14, 2026)
+  - First version: screen-reads /auction chat, saves listings, price table.
