@@ -1,6 +1,6 @@
 # MnM Auction Watcher
 
-A personal price tracker for **Monsters & Memories**. It reads the `/auction` chat off your own screen (screenshot + OCR, read-only, never touches the game), saves every post, and shows low / typical / high prices per item, with tabs for Crafting, Weapons, Armor, Accessories, Other, WTB, an overview pie chart, and a comparison against Trem prices from [MnMdb](https://mnm-db.com).
+A personal price tracker for **Monsters & Memories**. It reads the `/auction` chat off your own screen (screenshot + OCR, read-only, never touches the game), saves every post, and shows low / typical / high prices per item, with tabs for Crafting, Weapons, Armor, Accessories, Other, WTB, an overview pie chart, a watchlist that alerts you when an item you want is posted, and a comparison against Trem prices from [MnMdb](https://mnm-db.com).
 
 ## Download
 

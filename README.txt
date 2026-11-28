@@ -45,6 +45,9 @@ USING IT
      with low / typical / high prices and who's selling. Use the Type box to
      narrow down (e.g. Weapons -> Shield, Armor -> Feet, Accessories -> Ring).
    - Buying (WTB): what people want and what they're offering, with buyers.
+   - Watchlist: alerts when an item you want is posted (optionally only
+     under your max price). Add one with "+ Add watch" or right-click any
+     item -> "Watch this item...". Alerts need "Start watching" running.
    - Compare (MnMdb): your prices next to Trem's averages from mnm-db.com.
      ▲ = pricier on your server (good to sell there), ▼ = cheaper (good to
      buy). * means Trem has under 3 posts for it, so treat it as rough.

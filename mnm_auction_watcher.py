@@ -43,7 +43,7 @@ import mnmdb
 _MSS = getattr(mss, "MSS", None) or mss.mss  # newer mss renamed the class
 
 APP_NAME = "MnM Auction Watcher"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 UPDATE_REPO = "Mbarger29/mnm-auction-watcher"  # "owner/repo" on GitHub; the app checks its latest release for updates
 DB_SCHEMA = 1  # bump only if the database layout changes (older versions then warn instead of breaking it)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +65,10 @@ DEFAULT_CONFIG = {
     "wiki": "https://monstersandmemories.miraheze.org",
     "mnmdb_auto": True,      # refresh MnMdb (Trem) reference prices automatically
     "check_updates": True,   # look for a newer release on GitHub at startup
+    "watchlist": [],         # items to alert on - see WatchTab
+    "alert_sound": True,
+    "alert_popup": True,
+    "alert_flash": True,
 }
 
 # Make Tk use real screen pixels on high-DPI Windows displays, so the box you drag
@@ -87,6 +91,7 @@ def load_config():
             cfg.update(json.load(f))
     except (OSError, ValueError):
         pass
+    cfg["watchlist"] = [dict(r) for r in (cfg.get("watchlist") or []) if isinstance(r, dict) and r.get("item")]
     return cfg
 
 
@@ -123,6 +128,9 @@ def db_connect(path=None):
         raw TEXT, first_seen REAL, last_seen REAL, sightings INTEGER DEFAULT 1)""")
     con.execute("CREATE INDEX IF NOT EXISTS ix_item ON listings(server, item)")
     con.execute("CREATE INDEX IF NOT EXISTS ix_seen ON listings(last_seen)")
+    con.execute("""CREATE TABLE IF NOT EXISTS alerts (
+        id INTEGER PRIMARY KEY, server TEXT, item TEXT, player TEXT, intent TEXT, price INTEGER,
+        per_stack INTEGER, note TEXT, raw TEXT, at REAL)""")
     if con.execute("PRAGMA user_version").fetchone()[0] < DB_SCHEMA:
         con.execute(f"PRAGMA user_version={DB_SCHEMA}")
         con.commit()
@@ -139,6 +147,7 @@ def store_listings(con, server, listings, now=None):
                AND price IS ? AND per_stack=? AND last_seen>=? ORDER BY last_seen DESC LIMIT 1""",
             (server, l["player"], l["intent"], l["item"], l["price"], int(l["per_stack"]),
              now - DEDUPE_MINUTES * 60)).fetchone()
+        l["is_new"] = not row
         if row:
             con.execute("UPDATE listings SET last_seen=?, sightings=sightings+1 WHERE id=?", (now, row[0]))
         else:
@@ -356,6 +365,8 @@ def setup_style(root):
     root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
     root.option_add("*TCombobox*Listbox.font", (FONT, 10))
     st.configure("TCheckbutton", background=BG, foreground=TEXT)
+    st.configure("Card.TCheckbutton", background=SURFACE, foreground=TEXT2)
+    st.map("Card.TCheckbutton", background=[("active", SURFACE)])
     st.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
     st.configure("TNotebook.Tab", background=BG, foreground=MUTED, padding=(16, 8), borderwidth=0,
                  font=(FONT, 10, "bold"))
@@ -424,13 +435,14 @@ def wiki_url(base, item):
     return f"{base}/w/index.php?" + urllib.parse.urlencode({"search": item, "title": "Special:Search", "go": "Go"})
 
 
-def item_menu(widget, event, item, on_posts, app):
+def item_menu(widget, event, item, on_posts, app, side="sell", per_stack=False):
     """Right-click menu for an item row."""
     m = tk.Menu(widget, tearoff=0, bg=CARD, fg=TEXT, activebackground=ACCENT, activeforeground="#fff",
                 bd=0, font=(FONT, 10))
     if on_posts:
         m.add_command(label="Show all posts", command=on_posts)
     m.add_command(label="Open wiki page", command=lambda: app.open_wiki(item))
+    m.add_command(label="Watch this item...", command=lambda: app.add_watch(item, side, per_stack))
     m.add_separator()
     m.add_command(label="Copy item name", command=lambda: (widget.clipboard_clear(), widget.clipboard_append(item)))
     try:
@@ -619,7 +631,8 @@ class ListingTab(ttk.Frame):
     def right_click(self, e):
         item, stk = self._row_at(e)
         if item:
-            item_menu(self.tree, e, item, lambda: self.app.show_detail(item, stk, self.intent), self.app)
+            item_menu(self.tree, e, item, lambda: self.app.show_detail(item, stk, self.intent), self.app,
+                      self.intent, bool(stk))
 
     def ctrl_click(self, e):
         item, _ = self._row_at(e)
@@ -884,7 +897,8 @@ class Overview(ttk.Frame):
         if iid:
             self.top.selection_set(iid)
             stk, item = iid.split("|", 1)
-            item_menu(self.top, e, item, lambda: self.app.show_detail(item, int(stk), self.mode.get()), self.app)
+            item_menu(self.top, e, item, lambda: self.app.show_detail(item, int(stk), self.mode.get()), self.app,
+                      self.mode.get(), bool(int(stk)))
 
     def open_top(self, _e):
         sel = self.top.selection()
@@ -1047,7 +1061,294 @@ class CompareTab(ttk.Frame):
     def on_right(self, e):
         item, stk = self._sel(e)
         if item:
-            item_menu(self.tree, e, item, lambda: self.on_double(e), self.app)
+            item_menu(self.tree, e, item, lambda: self.on_double(e), self.app, self.side.get(), bool(stk))
+
+
+# ----------------------------------------------------------------- watchlist & alerts
+def watch_matches(rule, item):
+    name, want = item.lower(), rule["item"].strip().lower()
+    return name == want if rule.get("match", "exact") == "exact" else want in name
+
+
+def watch_label(rule):
+    if rule.get("limit") is None:
+        return "any price"
+    sign = "at or below" if rule["side"] == "sell" else "at or above"
+    return f"{sign} {ap.copper_to_str(rule['limit'])} {rule.get('per', 'each')}"
+
+
+class Toast(tk.Toplevel):
+    """Small always-on-top alert card in the bottom-right corner (shows over borderless games)."""
+    W, H = 380, 112
+
+    def __init__(self, app, title, line1, line2, color, on_open, slot):
+        super().__init__(app, bg=LINE)
+        self.app = app
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.97)
+        except tk.TclError:
+            pass
+        self.place_at(slot)
+        body = tk.Frame(self, bg=SURFACE)
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+        tk.Frame(body, bg=color, width=6).pack(side="left", fill="y")
+        inner = tk.Frame(body, bg=SURFACE)
+        inner.pack(side="left", fill="both", expand=True, padx=12, pady=10)
+        top = tk.Frame(inner, bg=SURFACE)
+        top.pack(fill="x")
+        tk.Label(top, text=title, bg=SURFACE, fg=TEXT, font=(FONT, 11, "bold"), anchor="w").pack(side="left")
+        close = tk.Label(top, text="✕", bg=SURFACE, fg=MUTED, cursor="hand2", font=(FONT, 11))
+        close.pack(side="right")
+        close.bind("<Button-1>", lambda e: self.close())
+        tk.Label(inner, text=line1, bg=SURFACE, fg=TEXT, font=(FONT, 10), anchor="w").pack(fill="x", pady=(4, 0))
+        tk.Label(inner, text=line2, bg=SURFACE, fg=TEXT2, font=(FONT, 9), anchor="w").pack(fill="x")
+        link = tk.Label(inner, text="Show posts", bg=SURFACE, fg="#6aa8f0", cursor="hand2", font=(FONT, 9, "underline"))
+        link.pack(anchor="w", pady=(4, 0))
+        link.bind("<Button-1>", lambda e: (on_open(), self.close()))
+        self.after(15000, self.close)
+
+    def place_at(self, slot):
+        x = self.winfo_screenwidth() - self.W - 18
+        y = self.winfo_screenheight() - (self.H + 12) * (slot + 1) - 50
+        self.geometry(f"{self.W}x{self.H}+{x}+{y}")
+
+    def close(self):
+        if self in self.app.toasts:
+            self.app.toasts.remove(self)
+            for i, t in enumerate(self.app.toasts):  # slide the rest down to fill the gap
+                t.place_at(i)
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+class WatchDialog:
+    """Add or edit one watch."""
+
+    def __init__(self, app, rule=None, item="", side="sell", per_stack=False):
+        self.app, self.rule = app, rule
+        r = rule or {"item": item, "match": "exact", "side": side, "limit": None,
+                     "per": "stack" if per_stack else "each"}
+        win = self.win = app._toplevel("Edit watch" if rule else "Add watch")
+        win.resizable(False, False)
+        win.transient(app)
+        f = ttk.Frame(win, padding=18)
+        f.pack()
+        ttk.Label(f, text="Edit watch" if rule else "Watch an item", style="Title.TLabel").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
+
+        ttk.Label(f, text="Item").grid(row=1, column=0, sticky="w")
+        self.item = tk.StringVar(value=r["item"])
+        self.item_cb = ttk.Combobox(f, textvariable=self.item, width=38)
+        self.item_cb.grid(row=1, column=1, columnspan=2, sticky="w", padx=8, pady=4)
+        self.item_cb.bind("<KeyRelease>", self.suggest)
+        self.item.trace_add("write", lambda *a: self.update_hint())
+        self.names = sorted({v for v in app.items.values()})
+
+        ttk.Label(f, text="Match").grid(row=2, column=0, sticky="w")
+        self.match = tk.StringVar(value=r.get("match", "exact"))
+        mf = ttk.Frame(f)
+        mf.grid(row=2, column=1, columnspan=2, sticky="w", padx=8, pady=4)
+        for val, txt in (("exact", "This exact item"), ("contains", "Any item with this in the name")):
+            ttk.Radiobutton(mf, text=txt, value=val, variable=self.match, style="Seg.TRadiobutton").pack(side="left")
+
+        ttk.Label(f, text="Alert when").grid(row=3, column=0, sticky="w")
+        self.side = tk.StringVar(value=r.get("side", "sell"))
+        sf = ttk.Frame(f)
+        sf.grid(row=3, column=1, columnspan=2, sticky="w", padx=8, pady=4)
+        for val, txt in (("sell", "Someone is selling (WTS)"), ("buy", "Someone is buying (WTB)")):
+            ttk.Radiobutton(sf, text=txt, value=val, variable=self.side, style="Seg.TRadiobutton",
+                            command=self.update_hint).pack(side="left")
+
+        self.limit_lbl = ttk.Label(f, text="")
+        self.limit_lbl.grid(row=4, column=0, sticky="w")
+        self.limit = tk.StringVar(value=ap.copper_to_str(r["limit"]) if r.get("limit") else "")
+        lf = ttk.Frame(f)
+        lf.grid(row=4, column=1, columnspan=2, sticky="w", padx=8, pady=4)
+        ttk.Entry(lf, textvariable=self.limit, width=14).pack(side="left")
+        self.per = tk.StringVar(value=r.get("per", "each"))
+        ttk.Combobox(lf, textvariable=self.per, values=["each", "stack"], state="readonly", width=7).pack(side="left", padx=6)
+        ttk.Label(lf, text="e.g. 5s, 1g 20s - leave blank for any price", style="Muted.TLabel").pack(side="left", padx=4)
+        self.hint = ttk.Label(f, text="", style="Muted.TLabel")
+        self.hint.grid(row=5, column=1, columnspan=2, sticky="w", padx=8)
+
+        bf = ttk.Frame(f)
+        bf.grid(row=6, column=0, columnspan=3, sticky="e", pady=(16, 0))
+        ttk.Button(bf, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bf, text="Save watch", style="Accent.TButton", command=self.save).pack(side="right", padx=8)
+        self.update_hint()
+        win.grab_set()
+        self.item_cb.focus_set()
+
+    def suggest(self, e=None):
+        q = self.item.get().strip().lower()
+        if len(q) >= 2 and (e is None or e.keysym not in ("Down", "Up", "Return", "Escape")):
+            hits = [n for n in self.names if n.lower().startswith(q)]
+            hits += [n for n in self.names if q in n.lower() and n not in hits]
+            self.item_cb["values"] = hits[:40]
+
+    def update_hint(self):
+        side = self.side.get()
+        self.limit_lbl.config(text="Max price" if side == "sell" else "Min offer")
+        r = self.app.ref.get(self.item.get().strip().lower())
+        rs = r and r[side]
+        avg = rs and (rs["avg10"] if rs["avg10"] is not None else rs["median30"])
+        if avg:
+            stk = f",  {fmt_ref(avg * r['stack'])} per stack of {r['stack']}" if r.get("stack") else ""
+            self.hint.config(text=f"Trem average: {fmt_ref(avg)} each{stk}")
+        else:
+            self.hint.config(text="")
+
+    def save(self):
+        item = self.item.get().strip()
+        if len(item) < 2:
+            messagebox.showwarning(APP_NAME, "Type an item name (or part of one).", parent=self.win)
+            return
+        txt = self.limit.get().strip()
+        limit = None
+        if txt:
+            limit = ap.parse_coins(txt)
+            if limit is None:
+                messagebox.showwarning(APP_NAME, "Write the price with coins, like 5s or 1g 20s.", parent=self.win)
+                return
+        if self.match.get() == "exact":  # tidy capitalisation to the real item name when we know it
+            item = self.app.items.get(categories.Catalog.norm(item), item)
+        rule = self.rule if self.rule is not None else {"id": int(time.time() * 1000), "on": True, "hits": 0}
+        rule.update(item=item, match=self.match.get(), side=self.side.get(), limit=limit, per=self.per.get())
+        if self.rule is None:
+            self.app.cfg["watchlist"].append(rule)
+        save_config(self.app.cfg)
+        self.app.watch.render()
+        self.win.destroy()
+
+
+class WatchTab(ttk.Frame):
+    def __init__(self, master, app):
+        super().__init__(master, style="Card.TFrame", padding=14)
+        self.app = app
+        head = ttk.Frame(self, style="Card.TFrame")
+        head.pack(fill="x")
+        tb = ttk.Frame(head, style="Card.TFrame")
+        tb.pack(side="left")
+        ttk.Label(tb, text="Watchlist", style="H2.TLabel").pack(anchor="w")
+        ttk.Label(tb, text="Get an alert the moment a watched item is posted. Alerts fire while 'Start watching' is on.",
+                  style="CardMuted.TLabel").pack(anchor="w")
+        opts = ttk.Frame(head, style="Card.TFrame")
+        opts.pack(side="right")
+        self.opt = {}
+        for key, txt in (("alert_popup", "Pop-up"), ("alert_sound", "Sound"), ("alert_flash", "Flash taskbar")):
+            v = tk.BooleanVar(value=app.cfg.get(key, True))
+            self.opt[key] = v
+            ttk.Checkbutton(opts, text=txt, variable=v, style="Card.TCheckbutton",
+                            command=lambda k=key: self.set_opt(k)).pack(side="left", padx=(10, 0))
+
+        bar = ttk.Frame(self, style="Card.TFrame")
+        bar.pack(fill="x", pady=(12, 8))
+        ttk.Button(bar, text="+ Add watch", style="Accent.TButton", command=lambda: app.add_watch()).pack(side="left")
+        ttk.Button(bar, text="Edit", command=self.edit).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Turn on/off", command=self.toggle).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Remove", command=self.remove).pack(side="left", padx=(8, 0))
+        ttk.Button(bar, text="Test alert", command=self.test).pack(side="right")
+
+        frame, self.tree = make_tree(self, [("on", "On", 50, "w"), ("item", "Item", 260, "w"),
+                                            ("match", "Match", 140, "w"), ("side", "Alert when", 140, "w"),
+                                            ("limit", "Price", 200, "w"), ("hits", "Alerts", 70, "e"),
+                                            ("last", "Last alert", 110, "w")])
+        self.tree.configure(height=7)
+        frame.pack(fill="x")
+        self.tree.tag_configure("off", foreground=MUTED)
+        self.tree.bind("<Double-1>", lambda e: self.edit())
+        self.tree.bind("<Delete>", lambda e: self.remove())
+
+        hist = ttk.Frame(self, style="Card.TFrame")
+        hist.pack(fill="x", pady=(16, 6))
+        ttk.Label(hist, text="Recent alerts", style="H2.TLabel").pack(side="left")
+        ttk.Button(hist, text="Clear", command=self.clear).pack(side="right")
+        frame2, self.alerts = make_tree(self, [("when", "When", 140, "w"), ("item", "Item", 240, "w"),
+                                               ("price", "Price", 110, "e"), ("who", "Who", 120, "w"),
+                                               ("side", "Side", 60, "w"), ("note", "Note", 200, "w"),
+                                               ("raw", "Original post", 300, "w")])
+        frame2.pack(fill="both", expand=True)
+        self.alerts.bind("<Double-1>", self.open_alert)
+        self.empty = ttk.Label(self, style="CardMuted.TLabel", text="")
+        self.empty.pack(anchor="w", pady=(6, 0))
+        self.render()
+
+    def set_opt(self, key):
+        self.app.cfg[key] = bool(self.opt[key].get())
+        save_config(self.app.cfg)
+
+    def _sel(self):
+        sel = self.tree.selection()
+        if not sel:
+            return None
+        return next((r for r in self.app.cfg["watchlist"] if str(r["id"]) == sel[0]), None)
+
+    def render(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, r in enumerate(self.app.cfg["watchlist"]):
+            tags = (["odd"] if i % 2 else []) + ([] if r.get("on", True) else ["off"])
+            self.tree.insert("", "end", iid=str(r["id"]), tags=tags, values=(
+                "✓" if r.get("on", True) else "off", r["item"],
+                "exact item" if r.get("match") == "exact" else "name contains",
+                "selling (WTS)" if r["side"] == "sell" else "buying (WTB)", watch_label(r), r.get("hits", 0),
+                ago(r["last"]) if r.get("last") else "-"))
+        self.alerts.delete(*self.alerts.get_children())
+        rows = self.app.con.execute("""SELECT id, at, item, price, per_stack, player, intent, note, raw FROM alerts
+                                       WHERE server=? ORDER BY at DESC LIMIT 300""", (self.app.cfg["server"],))
+        n = 0
+        for i, (aid, at, item, price, stk, player, intent, note, raw) in enumerate(rows):
+            n += 1
+            p = (ap.copper_to_str(price) + (" /stack" if stk else "")) if price is not None else "no price"
+            self.alerts.insert("", "end", iid=f"{int(stk)}|{intent}|{item}|{aid}", tags=["odd"] if i % 2 else [],
+                               values=(datetime.fromtimestamp(at).strftime("%b %d %I:%M %p"), item, p, player,
+                                       "WTS" if intent == "sell" else "WTB", note or "", raw))
+        if not self.app.cfg["watchlist"]:
+            self.empty.config(text="No watches yet. Click '+ Add watch', or right-click any item on the other tabs "
+                                   "and choose 'Watch this item...'.")
+        else:
+            self.empty.config(text="Double-click an alert to see that item's posts. Watches are per server and "
+                                   "skip repeat posts (same player, item and price within an hour).")
+
+    def edit(self):
+        r = self._sel()
+        if r:
+            WatchDialog(self.app, rule=r)
+
+    def toggle(self):
+        r = self._sel()
+        if r:
+            r["on"] = not r.get("on", True)
+            save_config(self.app.cfg)
+            self.render()
+            self.tree.selection_set(str(r["id"]))
+
+    def remove(self):
+        r = self._sel()
+        if r and messagebox.askyesno(APP_NAME, f"Stop watching '{r['item']}'?"):
+            self.app.cfg["watchlist"].remove(r)
+            save_config(self.app.cfg)
+            self.render()
+
+    def clear(self):
+        if messagebox.askyesno(APP_NAME, "Clear the alert history for this server?"):
+            self.app.con.execute("DELETE FROM alerts WHERE server=?", (self.app.cfg["server"],))
+            self.app.con.commit()
+            self.render()
+
+    def test(self):
+        self.app.notify("Test alert", "This is what an alert looks like", "Watching is ready to go", ACCENT,
+                        lambda: None)
+
+    def open_alert(self, e):
+        iid = self.alerts.identify_row(e.y)
+        if iid:
+            stk, intent, rest = iid.split("|", 2)
+            item = rest.rsplit("|", 1)[0]
+            self.app.show_detail(item, int(stk), intent)
 
 
 # ----------------------------------------------------------------- main window
@@ -1074,6 +1375,7 @@ class App(tk.Tk):
         self.new_total = 0
         self.last_scan = None
         self.ref, self.ref_time, self.ref_busy = {}, None, False
+        self.toasts = []
         self.load_mnmdb_cache()
         self._build()
         self.refresh_all()
@@ -1144,6 +1446,8 @@ class App(tk.Tk):
         wtb = ListingTab(self.nb, self, intent="buy")
         self.nb.add(wtb, text="Buying (WTB)")
         self.tabs.append(wtb)
+        self.watch = WatchTab(self.nb, self)
+        self.nb.add(self.watch, text="Watchlist")
         self.compare = CompareTab(self.nb, self)
         self.nb.add(self.compare, text="Compare (MnMdb)")
 
@@ -1199,6 +1503,7 @@ class App(tk.Tk):
         for t in self.tabs:
             t.set_rows(rows)
         self.compare.set_rows(rows)
+        self.watch.render()
 
     def server_changed(self):
         v = self.server_var.get().strip() or "Estaire"
@@ -1314,6 +1619,7 @@ class App(tk.Tk):
                 self.scans += 1
                 self.last_scan = datetime.now().strftime("%I:%M:%S %p").lstrip("0")
                 if kind == "scan":
+                    self.check_watches(listings)
                     self.new_total += new
                     changed = changed or new > 0
                     self.live.delete("1.0", "end")
@@ -1525,6 +1831,97 @@ class App(tk.Tk):
             if age is None or age > mnmdb.MAX_AGE_HOURS:
                 self.update_mnmdb()
         self.after(30 * 60 * 1000, self.auto_mnmdb)
+
+    # ---- watchlist
+    def add_watch(self, item="", side="sell", per_stack=False):
+        WatchDialog(self, item=item, side=side, per_stack=per_stack)
+
+    def stack_size(self, item, listing=None):
+        r = self.ref.get(str(item).lower())
+        if r and r.get("stack"):
+            return r["stack"]
+        if listing and listing.get("per_stack") and listing.get("qty"):
+            return listing["qty"]
+        return None
+
+    def check_watches(self, listings):
+        rules = [r for r in self.cfg["watchlist"] if r.get("on", True)]
+        if not rules or not listings:
+            return
+        fired = False
+        for l in listings:
+            if not l.get("is_new"):
+                continue
+            for r in rules:
+                if l["intent"] != r["side"] or not watch_matches(r, l["item"]):
+                    continue
+                note = self._price_check(r, l)
+                if note is False:
+                    continue
+                self._fire(r, l, note)
+                fired = True
+                break  # one alert per post even if several watches match
+        if fired:
+            save_config(self.cfg)
+            self.watch.render()
+
+    def _price_check(self, rule, l):
+        """True/'' = alert, a string = alert with a note, False = price outside the limit."""
+        limit = rule.get("limit")
+        price = l["price"] if l["per_stack"] else (l["unit"] or l["price"])
+        if limit is None:
+            return "" if price is not None else "no price listed"
+        if price is None:
+            return "no price listed"
+        want_stack = rule.get("per") == "stack"
+        if bool(l["per_stack"]) != want_stack:
+            size = self.stack_size(l["item"], l)
+            if not size:
+                return "priced per " + ("stack" if l["per_stack"] else "item") + " - check it"
+            price = price / size if l["per_stack"] else price * size
+        ok = price <= limit if rule["side"] == "sell" else price >= limit
+        return "" if ok else False
+
+    def _fire(self, rule, l, note):
+        now = time.time()
+        rule["hits"] = rule.get("hits", 0) + 1
+        rule["last"] = now
+        self.con.execute("""INSERT INTO alerts (server, item, player, intent, price, per_stack, note, raw, at)
+                            VALUES (?,?,?,?,?,?,?,?,?)""", (self.cfg["server"], l["item"], l["player"], l["intent"],
+                         l["price"], int(l["per_stack"]), note, l["raw"], now))
+        self.con.commit()
+        selling = l["intent"] == "sell"
+        price = (ap.copper_to_str(l["price"]) + (" per stack" if l["per_stack"] else "")) if l["price"] is not None \
+            else "no price listed"
+        title = f"{'🔔 For sale' if selling else '🔔 Wanted'}: {l['item']}"
+        line1 = f"{price}  -  {l['player']}"
+        line2 = note or (f"Your limit: {watch_label(rule)}" if rule.get("limit") is not None else "Any price")
+        self.notify(title, line1, line2, CAT_COLORS.get(self.catalog.category(l["item"])[0], ACCENT),
+                    lambda: self.show_detail(l["item"], int(bool(l["per_stack"])), l["intent"]))
+
+    def notify(self, title, line1, line2, color, on_open):
+        if self.cfg.get("alert_popup", True):
+            while len(self.toasts) >= 4:
+                self.toasts[0].close()
+            for i, t in enumerate(self.toasts):  # restack the ones still showing
+                t.place_at(i)
+            self.toasts.append(Toast(self, title, line1, line2, color, on_open, len(self.toasts)))
+        if self.cfg.get("alert_sound", True):
+            try:
+                import winsound
+                winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS | winsound.SND_ASYNC)
+            except Exception:
+                self.bell()
+        if self.cfg.get("alert_flash", True) and sys.platform == "win32":
+            try:
+                class FLASHWINFO(ctypes.Structure):
+                    _fields_ = [("cbSize", ctypes.c_uint), ("hwnd", ctypes.c_void_p), ("dwFlags", ctypes.c_uint),
+                                ("uCount", ctypes.c_uint), ("dwTimeout", ctypes.c_uint)]
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+                info = FLASHWINFO(ctypes.sizeof(FLASHWINFO), hwnd, 0x3 | 0xC, 0, 0)  # flash until focused
+                ctypes.windll.user32.FlashWindowEx(ctypes.byref(info))
+            except Exception:
+                pass
 
     # ---- update check (GitHub releases)
     def check_for_update(self):

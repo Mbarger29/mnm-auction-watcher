@@ -5,6 +5,18 @@ Your price history is NOT stored in this folder (it's in
 can keep several versions side by side and switch between them. Every
 version reads the same data.
 
+1.6.0  (Nov 28, 2026)
+  - Watchlist: get an alert the moment a watched item is posted.
+    - Watch an exact item, or any item with a word in its name (e.g. "ruby").
+    - Alert on sellers (WTS) or buyers (WTB), with an optional price limit:
+      max price for sellers, minimum offer for buyers, each or per stack.
+      Stack and single-item prices are converted so they compare fairly.
+    - Alerts: pop-up card in the bottom-right corner (shows over the game in
+      borderless/windowed mode), a sound, and a flashing taskbar icon. Each
+      can be turned off. Repeat posts don't re-alert.
+    - Alert history with the original post; double-click to see the item.
+  - Right-click any item on any tab -> "Watch this item..." to add it fast.
+
 1.5.0  (Nov 28, 2026)
   - Compare with MnMdb: new "Compare (MnMdb)" tab puts your server's prices
     next to Trem's averages from mnm-db.com - Yours, Trem 10-day average,
