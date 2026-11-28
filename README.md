@@ -11,8 +11,8 @@ Your price history lives outside the app folder, so every version reads the same
 ## Releasing a new version
 
 1. Bump `APP_VERSION` in `mnm_auction_watcher.py` and add an entry at the top of `CHANGELOG.txt`.
-2. Commit, then tag and push: `git tag v1.6.0 && git push origin main --tags`
-3. GitHub Actions runs the tests, builds the zip and publishes the release with the changelog notes.
+2. Commit and push to `main`.
+3. GitHub Actions sees the new version, runs the tests, builds the zip, creates the `vX.Y.Z` tag and publishes the release with the changelog notes. Pushes that don't change the version don't release anything. You can also re-run it from the **Actions** tab.
 
 ## Credits
 

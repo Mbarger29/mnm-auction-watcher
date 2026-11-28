@@ -1,13 +1,21 @@
-# Push a tag like v1.6.0 and this builds the zip and publishes a GitHub Release
-# with that version's CHANGELOG.txt notes. The app's update check reads it.
+# Publishes a GitHub Release whenever APP_VERSION in mnm_auction_watcher.py is
+# bumped on main (or when run by hand from the Actions tab). It runs the tests,
+# builds MnM-Auction-Watcher-vX.Y.Z.zip, creates the vX.Y.Z tag and posts the
+# release with that version's CHANGELOG.txt notes. The app's update check reads it.
 name: Release
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: ["mnm_auction_watcher.py", "CHANGELOG.txt"]
+  workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -17,16 +25,33 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Test
-        run: python tests/test_basics.py
-      - name: Build zip
-        run: python scripts/build_zip.py "${GITHUB_REF_NAME}"
-      - name: Release notes
-        run: python scripts/release_notes.py "${GITHUB_REF_NAME}" > notes.md
-      - name: Publish release
+      - name: Read version
+        id: v
+        run: echo "tag=v$(grep -oP 'APP_VERSION = "\K[^"]+' mnm_auction_watcher.py)" >> "$GITHUB_OUTPUT"
+      - name: Skip if already released
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/*.zip \
-            --title "MnM Auction Watcher ${GITHUB_REF_NAME}" \
+          if gh release view "${{ steps.v.outputs.tag }}" >/dev/null 2>&1; then
+            echo "Release ${{ steps.v.outputs.tag }} already exists - nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Test
+        if: steps.check.outputs.skip != 'true'
+        run: python tests/test_basics.py
+      - name: Build zip
+        if: steps.check.outputs.skip != 'true'
+        run: python scripts/build_zip.py "${{ steps.v.outputs.tag }}"
+      - name: Release notes
+        if: steps.check.outputs.skip != 'true'
+        run: python scripts/release_notes.py "${{ steps.v.outputs.tag }}" > notes.md
+      - name: Publish release
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ steps.v.outputs.tag }}" dist/*.zip \
+            --target "${GITHUB_SHA}" \
+            --title "MnM Auction Watcher ${{ steps.v.outputs.tag }}" \
             --notes-file notes.md
