@@ -7,7 +7,7 @@ name: Release
 on:
   push:
     branches: [main]
-    paths: ["mnm_auction_watcher.py", "CHANGELOG.txt"]
+    paths: ["mnm_auction_watcher.py", "CHANGELOG.txt", ".github/workflows/release.yml"]
   workflow_dispatch:
 
 permissions:
